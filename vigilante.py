@@ -6,8 +6,9 @@ import numpy as np
 TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 CHATS = ["9042084383", "5368386043"]
 PARES = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"]
+APALANCAMIENTO = 5
 
-def obtener_velas(symbol, interval="5m", limit=250):
+def obtener_velas(symbol, interval="15m", limit=250):
     dominio = "data-api.binance.vision"
     url = f"https://{dominio}/api/v3/klines"
     try:
@@ -20,7 +21,7 @@ def obtener_velas(symbol, interval="5m", limit=250):
         return None
 
 def analizar(symbol):
-    df = obtener_velas(symbol, "5m", 250)
+    df = obtener_velas(symbol, "15m", 250)
     df1h = obtener_velas(symbol, "1h", 220)
     if df is None or df1h is None:
         return
@@ -53,9 +54,19 @@ def analizar(symbol):
         es_compra = sc >= sv
         icono = "🟢" if es_compra else "🔴"
         accion = "COMPRA (LONG)" if es_compra else "VENTA (SHORT)"
-        sl = round(p - 1.5*atr, dec) if es_compra else round(p + 1.5*atr, dec)
-        tp = round(p + 3.0*atr, dec) if es_compra else round(p - 3.0*atr, dec)
-        msg = f"{icono} ALERTA 24/7 ({score}%)\nPar: {symbol}\nAccion: {accion}\nEntrada: {round(p, dec)}\nStop-Loss: {sl}\nTake-Profit: {tp}"
+        dist_sl = 1.5 * atr
+        sl = round(p - dist_sl, dec) if es_compra else round(p + dist_sl, dec)
+        tp = round(p + 3.0 * atr, dec) if es_compra else round(p - 3.0 * atr, dec)
+        sl_roi = max(1, round((dist_sl / p) * 100 * APALANCAMIENTO))
+        tp_roi = sl_roi * 2
+        msg = (
+            f"{icono} ALERTA 15M ({score}%)\n"
+            f"Par: {symbol}\n"
+            f"Accion: {accion}\n"
+            f"Entrada Ref: {round(p, dec)}\n"
+            f"Stop-Loss: {sl} ({sl_roi}% ROI)\n"
+            f"Take-Profit: {tp} ({tp_roi}% ROI)"
+        )
         host = "api.telegram.org"
         for cid in CHATS:
             requests.post(f"https://{host}/bot{TOKEN}/sendMessage", json={"chat_id": cid, "text": msg}, timeout=8)
