@@ -1,210 +1,171 @@
-import streamlit as st
+import os
+import time
 import requests
 import pandas as pd
 import numpy as np
+import streamlit as st
 import plotly.express as px
 from datetime import datetime
-import os
-import time
 
-st.set_page_config(page_title="Radar Binance Pro", page_icon="📈", layout="wide")
+st.set_page_config(page_title="AEGIS Radar Binance", page_icon="🛡️", layout="wide")
 
-PARES_DEFAULT = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"]
-ARCHIVO_RECORD = "record_trading.csv"
+TOKEN_FIJO = os.getenv("TELEGRAM_TOKEN", "")
+CHATS_FIJOS = ["9042084383", "5368386043"]
+PARES = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"]
+APALANCAMIENTO = 5
 
-@st.cache_data(ttl=15)
-def obtener_velas_binance(symbol, interval="5m", limit=250):
+if "enviados" not in st.session_state:
+    st.session_state.enviados = set()
+if "historial" not in st.session_state:
+    st.session_state.historial = []
+
+def obtener_velas(symbol, interval="15m", limit=250):
     dominio = "data-api.binance.vision"
     url = f"https://{dominio}/api/v3/klines"
-    params = {"symbol": symbol, "interval": interval, "limit": limit}
     try:
-        r = requests.get(url, params=params, timeout=5)
-        r.raise_for_status()
-        data = r.json()
-        df = pd.DataFrame(data, columns=[
-            "open_time", "open", "high", "low", "close", "volume",
-            "close_time", "qav", "num_trades", "taker_base_vol", "taker_quote_vol", "ignore"
-        ])
-        for col in ["open", "high", "low", "close", "volume"]:
+        r = requests.get(url, params={"symbol": symbol, "interval": interval, "limit": limit}, timeout=8)
+        df = pd.DataFrame(r.json(), columns=["t","o","h","l","c","v","ct","q","n","tb","tq","i"])
+        for col in ["o","h","l","c","v"]:
             df[col] = df[col].astype(float)
         return df
     except Exception:
         return None
-def calcular_indicadores(df):
-    df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
-    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
 
-    delta = df["close"].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    rs = gain / loss
-    df["rsi"] = 100 - (100 / (1 + rs))
-
-    exp1 = df["close"].ewm(span=12, adjust=False).mean()
-    exp2 = df["close"].ewm(span=26, adjust=False).mean()
-    df["macd"] = exp1 - exp2
-    df["macd_signal"] = df["macd"].ewm(span=9, adjust=False).mean()
-
-    high_low = df["high"] - df["low"]
-    high_close = np.abs(df["high"] - df["close"].shift())
-    low_close = np.abs(df["low"] - df["close"].shift())
-    ranges = pd.concat([high_low, high_close, low_close], axis=1)
-    true_range = np.max(ranges, axis=1)
-    df["atr"] = true_range.rolling(14).mean()
-
-    df["vol_ma20"] = df["volume"].rolling(20).mean()
-    return df
-
-
-def analizar_par(symbol, tf_operacion="5m"):
-    df_op = obtener_velas_binance(symbol, tf_operacion, 250)
-    df_1h = obtener_velas_binance(symbol, "1h", 220)
-    if df_op is None or df_1h is None:
+def analizar_par(symbol, tf):
+    df = obtener_velas(symbol, tf, 250)
+    df1h = obtener_velas(symbol, "1h", 220)
+    if df is None or df1h is None:
         return None
-    df_op = calcular_indicadores(df_op)
-    df_1h = calcular_indicadores(df_1h)
-    ultima = df_op.iloc[-1]
-    macro = df_1h.iloc[-1]
-    precio = ultima["close"]
-    atr = ultima["atr"]
+    ema20 = df["c"].ewm(span=20, adjust=False).mean().iloc[-1]
+    ema50 = df["c"].ewm(span=50, adjust=False).mean().iloc[-1]
+    ema200_1h = df1h["c"].ewm(span=200, adjust=False).mean().iloc[-1]
+    delta = df["c"].diff()
+    rs = delta.where(delta > 0, 0).rolling(14).mean() / (-delta.where(delta < 0, 0)).rolling(14).mean()
+    rsi = (100 - (100 / (1 + rs))).iloc[-1]
+    macd = df["c"].ewm(span=12, adjust=False).mean() - df["c"].ewm(span=26, adjust=False).mean()
+    sig = macd.ewm(span=9, adjust=False).mean()
+    tr = np.max(pd.concat([df["h"]-df["l"], np.abs(df["h"]-df["c"].shift()), np.abs(df["l"]-df["c"].shift())], axis=1), axis=1)
+    atr = tr.rolling(14).mean().iloc[-1]
+    vol_ok = df["v"].iloc[-1] > df["v"].rolling(20).mean().iloc[-1]
+    p = df["c"].iloc[-1]
+    p1h = df1h["c"].iloc[-1]
 
-    score_c, score_v = 0, 0
-    mot_c, mot_v = [], []
+    sc, sv = 0, 0
+    if p1h > ema200_1h: sc += 30
+    else: sv += 30
+    if p > ema50 and ema20 > ema50: sc += 25
+    elif p < ema50 and ema20 < ema50: sv += 25
+    if 35 <= rsi <= 62 and macd.iloc[-1] > sig.iloc[-1]: sc += 25
+    elif 38 <= rsi <= 65 and macd.iloc[-1] < sig.iloc[-1]: sv += 25
+    if vol_ok: sc += 20; sv += 20
 
-    if macro["close"] > macro["ema200"]:
-        score_c += 30
-        mot_c.append("Tendencia 1H Alcista")
-    else:
-        score_v += 30
-        mot_v.append("Tendencia 1H Bajista")
+    score = max(sc, sv)
+    es_compra = sc >= sv
+    dec = 2 if p > 100 else (4 if p > 1 else 6)
+    dist_sl = 1.5 * atr
+    sl = round(p - dist_sl, dec) if es_compra else round(p + dist_sl, dec)
+    tp = round(p + 3.0 * atr, dec) if es_compra else round(p - 3.0 * atr, dec)
+    sl_roi = max(1, round((dist_sl / p) * 100 * APALANCAMIENTO))
+    tp_roi = sl_roi * 2
 
-    if precio > ultima["ema50"] and ultima["ema20"] > ultima["ema50"]:
-        score_c += 25
-        mot_c.append("Alineación EMA20/50")
-    elif precio < ultima["ema50"] and ultima["ema20"] < ultima["ema50"]:
-        score_v += 25
-        mot_v.append("Alineación EMA20/50")
+    return {
+        "Par": symbol,
+        "Score": score,
+        "Accion": "COMPRA (LONG)" if es_compra else "VENTA (SHORT)",
+        "EsCompra": es_compra,
+        "Precio": round(p, dec),
+        "SL": sl,
+        "TP": tp,
+        "SL_ROI": sl_roi,
+        "TP_ROI": tp_roi,
+        "Tendencia1H": "Alcista" if p1h > ema200_1h else "Bajista",
+        "RSI": round(rsi, 1)
+    }
 
-    if 35 <= ultima["rsi"] <= 62 and ultima["macd"] > ultima["macd_signal"]:
-        score_c += 25
-        mot_c.append("Impulso RSI + MACD")
-    elif 38 <= ultima["rsi"] <= 65 and ultima["macd"] < ultima["macd_signal"]:
-        score_v += 25
-        mot_v.append("Debilidad RSI + MACD")
-
-    if ultima["volume"] > ultima["vol_ma20"]:
-        score_c += 20
-        score_v += 20
-        mot_c.append("Volumen Alto")
-        mot_v.append("Volumen Alto")
-
-    dec = 2 if precio > 100 else (4 if precio > 1 else 6)
-    if score_c >= score_v:
-        return {"Par": symbol, "Dirección": "COMPRA (LONG)", "Score": score_c,
-                "Entrada": round(precio, dec), "StopLoss": round(precio - 1.5 * atr, dec),
-                "TakeProfit": round(precio + 3.0 * atr, dec), "RSI": round(ultima["rsi"], 1),
-                "Estrategia": " + ".join(mot_c)}
-    else:
-        return {"Par": symbol, "Dirección": "VENTA (SHORT)", "Score": score_v,
-                "Entrada": round(precio, dec), "StopLoss": round(precio + 1.5 * atr, dec),
-                "TakeProfit": round(precio - 3.0 * atr, dec), "RSI": round(ultima["rsi"], 1),
-                "Estrategia": " + ".join(mot_v)}
-
-def enviar_telegram(token, chat_id, s):
-    if not token or not chat_id:
-        return False
-    icono = "🟢" if "COMPRA" in s["Dirección"] else "🔴"
-    msg = (f"{icono} SENAL ({s['Score']}%)\nPar: {s['Par']}\nAccion: {s['Dirección']}\n"
-           f"Estrategia: {s['Estrategia']}\nEntrada: {s['Entrada']}\n"
-           f"Stop-Loss: {s['StopLoss']}\nTake-Profit: {s['TakeProfit']}")
-    host_tg = "api.telegram.org"
-    url = f"https://{host_tg}/bot{token}/sendMessage"
-    try:
-        r = requests.post(url, json={"chat_id": str(chat_id).strip(), "text": msg}, timeout=5)
-        return r.status_code == 200
-    except Exception:
-        return False
-
-
-def cargar_record():
-    if os.path.exists(ARCHIVO_RECORD):
-        return pd.read_csv(ARCHIVO_RECORD)
-    return pd.DataFrame(columns=["Fecha", "Par", "Dirección", "Resultado", "PnL_USDT", "Balance"])
-
-def guardar_operacion(par, direccion, resultado, monto_usdt):
-    df = cargar_record()
-    bal_ant = df["Balance"].iloc[-1] if not df.empty else 0.0
-    nueva = pd.DataFrame([{"Fecha": datetime.now().strftime("%Y-%m-%d %H:%M"), "Par": par,
-                           "Dirección": direccion, "Resultado": resultado,
-                           "PnL_USDT": monto_usdt, "Balance": bal_ant + monto_usdt}])
-    pd.concat([df, nueva], ignore_index=True).to_csv(ARCHIVO_RECORD, index=False)
-
-
-st.title("📡 Radar Binance Pro | Filtro de Alta Probabilidad")
-
-TOKEN_FIJO = os.getenv("TELEGRAM_TOKEN", "")
-
-CHATS_FIJOS = ["9042084383", "5368386043"]
-
-if "enviadas" not in st.session_state:
-    st.session_state.enviadas = {}
+def enviar_telegram(token, chats, texto):
+    host = "api.telegram.org"
+    for cid in chats:
+        cid = cid.strip()
+        if cid:
+            try:
+                requests.post(f"https://{host}/bot{token}/sendMessage", json={"chat_id": cid, "text": texto}, timeout=6)
+            except Exception:
+                pass
 
 with st.sidebar:
-    st.header("⚙️ Configuración")
-    tf = st.selectbox("Temporalidad", ["5m", "15m", "1h"], index=0)
-    score_min = st.slider("Filtro Mínimo (%)", 60, 100, 80, step=5)
-    pares = st.multiselect("Monedas a Vigilar", PARES_DEFAULT, default=PARES_DEFAULT)
+    st.title("🛡️ AEGIS Radar")
+    tf = st.selectbox("Temporalidad", ["5m", "15m", "1h"], index=1)
+    min_score = st.slider("Filtro Mínimo (%)", 50, 100, 80, step=5)
     st.divider()
-    st.subheader("📲 Telegram Automático")
-    tg_token = st.text_input("Bot Token", value=TOKEN_FIJO, type="password")
-    tg_chats = st.text_input("Chat IDs (separados por coma)", value=",".join(CHATS_FIJOS))
-    auto_envio = st.checkbox("Enviar alertas en automático", value=True)
+    token_input = st.text_input("Bot Token", value=TOKEN_FIJO, type="password")
+    chats_input = st.text_input("Chat IDs", value=",".join(CHATS_FIJOS))
+    auto_tg = st.checkbox("Enviar alertas en automático", value=True)
     auto_ref = st.checkbox("Auto-actualizar cada 30 seg", value=True)
 
-tab1, tab2 = st.tabs(["🎯 Radar y Copy-Paste", "📊 Récord y Gráficos"])
+st.title("🛡️ Radar Binance AEGIS — Señales con ROI (5x)")
+tab1, tab2 = st.tabs(["📡 Radar en Vivo", "📊 Récord y Gráficos"])
 
 with tab1:
-    if st.button("🔄 Escanear Mercado Ahora", type="primary"):
-        st.cache_data.clear()
+    resultados = [r for r in (analizar_par(p, tf) for p in PARES) if r is not None]
+    resultados.sort(key=lambda x: x["Score"], reverse=True)
+    oportunidades = [r for r in resultados if r["Score"] >= min_score]
 
-    res_lista = [analizar_par(p, tf) for p in pares]
-    res_lista = [r for r in res_lista if r is not None]
+    if oportunidades:
+        for op in oportunidades:
+            color = "green" if op["EsCompra"] else "red"
+            icono = "🟢" if op["EsCompra"] else "🔴"
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns([2, 2, 2, 2])
+                c1.markdown(f"### {icono} {op['Par']}\n**{op['Accion']}** | Score: **{op['Score']}%**")
+                c2.metric("Entrada Ref.", f"{op['Precio']}")
+                c3.metric("Take-Profit (5x)", f"{op['TP_ROI']}% ROI", delta=f"Precio: {op['TP']}")
+                c4.metric("Stop-Loss (5x)", f"{op['SL_ROI']}% ROI", delta=f"Precio: {op['SL']}", delta_color="inverse")
 
-    if res_lista:
-        df_res = pd.DataFrame(res_lista).sort_values(by="Score", ascending=False)
-        validas = df_res[df_res["Score"] >= score_min]
+            clave = f"{op['Par']}_{op['Accion']}_{tf}_{datetime.now().strftime('%Y%m%d_%H')}"
+            if auto_tg and token_input and clave not in st.session_state.enviados:
+                msg = (
+                    f"{icono} ALERTA {tf.upper()} ({op['Score']}%)\n"
+                    f"Par: {op['Par']}\n"
+                    f"Accion: {op['Accion']}\n"
+                    f"Entrada Ref: {op['Precio']}\n"
+                    f"Stop-Loss: {op['SL']} ({op['SL_ROI']}% ROI)\n"
+                    f"Take-Profit: {op['TP']} ({op['TP_ROI']}% ROI)"
+                )
+                enviar_telegram(token_input, chats_input.split(","), msg)
+                st.session_state.enviados.add(clave)
+    else:
+        st.info(f"⏳ Ninguna moneda supera el {min_score}% en {tf} ahora. Espera confirmación.")
 
-        if not validas.empty:
-            st.success(f"🔥 {len(validas)} señal(es) con Score ≥ {score_min}%")
-            for _, s in validas.iterrows():
-                clave = f"{s['Par']}_{s['Dirección']}_{tf}"
-                ahora = time.time()
-                if auto_envio and tg_token and tg_chats:
-                    if ahora - st.session_state.enviadas.get(clave, 0) > 900:
-                        for cid in tg_chats.split(","):
-                            enviar_telegram(tg_token, cid.strip(), s)
-                        st.session_state.enviadas[clave] = ahora
+    st.subheader("Vista General del Mercado")
+    if resultados:
+        df_tabla = pd.DataFrame(resultados)[["Par", "Score", "Accion", "Precio", "TP_ROI", "SL_ROI", "Tendencia1H", "RSI"]]
+        df_tabla.columns = ["Par", "Score (%)", "Dirección", "Precio", "TP ROI 5x (%)", "SL ROI 5x (%)", "Tendencia 1H", "RSI"]
+        st.dataframe(df_tabla, use_container_width=True, hide_index=True)
 
-                with st.container(border=True):
-                    c1, c2, c3, c4 = st.columns(4)
-                    c1.markdown(f"### {s['Par']} — {s['Dirección']}")
-                    c1.caption(f"Confianza: {s['Score']}% | RSI: {s['RSI']}")
-                    c1.write(f"📌 {s['Estrategia']}")
-                    c2.write("**🎯 Entrada:**")
-                    c2.code(str(s["Entrada"]), language=None)
-                    c3.write("**🛑 Stop-Loss:**")
-                    c3.code(str(s["StopLoss"]), language=None)
-                    c4.write("**💰 Take-Profit (1:2):**")
-                    c4.code(str(s["TakeProfit"]), language=None)
+with tab2:
+    st.subheader("Registrar Operación")
+    with st.form("form_op", clear_on_submit=True):
+        col1, col2, col3 = st.columns(3)
+        f_par = col1.selectbox("Par", PARES)
+        f_dir = col2.selectbox("Dirección", ["COMPRA (LONG)", "VENTA (SHORT)"])
+        f_pnl = col3.number_input("Ganancia / Pérdida (USDT)", step=0.5, format="%.2f")
+        if st.form_submit_button("Guardar en Récord"):
+            st.session_state.historial.append({
+                "Fecha": datetime.now().strftime("%d/%m %H:%M"),
+                "Par": f_par,
+                "Dirección": f_dir,
+                "PnL (USDT)": f_pnl,
+                "Resultado": "Ganada" if f_pnl > 0 else "Perdida"
+            })
+            st.success("Operación registrada.")
 
-                    if tg_token and tg_chats:
-                        if st.button(f"📲 Reenviar {s['Par']}", key=f"btn_{s['Par']}"):
-                            for cid in tg_chats.split(","):
-                                enviar_telegram(tg_token, cid.strip(), s)
-                            st.toast(f"Enviado {s['Par']} a ambos chats ✅")
-        else:
-            st.warning(f"⏳ Ninguna moneda supera el {score_min}% ahora. Espera confirmación.")
+    if st.session_state.historial:
+        df_h = pd.DataFrame(st.session_state.historial)
+        df_h["Acumulado"] = df_h["PnL (USDT)"].cumsum()
+        st.dataframe(df_h, use_container_width=True, hide_index=True)
+        fig = px.line(df_h, x="Fecha", y="Acumulado", markers=True, title="Curva de Capital (USDT)")
+        st.plotly_chart(fig, use_container_width=True)
 
-        st.subheader("📋 Panorama General")
-        st.dataframe(df_res, use_container_width=True, hide_index=True)
+if auto_ref:
+    time.sleep(30)
+    st.rerun()
